@@ -1,41 +1,22 @@
-"""
-Database adapter registry — add new databases here.
-"""
+"""Database adapters and explicitly scoped session domains."""
+
+from urllib.parse import urlsplit
 
 DB_REGISTRY = {
 
     "ieee": {
         "name": "ieee",
         "label": "IEEE Xplore",
-        "sp_url": (
-            "https://ieeexplore.ieee.org/servlet/wayf.jsp"
-            "?entityId={entity_id_raw}"
-            "&url=https%3A%2F%2Fieeexplore.ieee.org%2FXplore%2Fhome.jsp"
-        ),
         "home_url": "https://ieeexplore.ieee.org/Xplore/home.jsp",
-        "cookie_accept": [
-            'button:has-text("全部接受")',
-            'button:has-text("Accept All")',
-        ],
-        "target_url_pattern": "**/ieeexplore.ieee.org/Xplore/**",
+        "domains": ("ieee.org",),
         "adapter": "carsi_search.databases.ieee:IeeeAdapter",
     },
 
     "sciencedirect": {
         "name": "sciencedirect",
         "label": "ScienceDirect (Elsevier)",
-        "sp_url": (
-            "https://auth.elsevier.com/ShibAuth/institutionLogin"
-            "?entityID={entity_id_raw}"
-            "&appReturnURL=https%3A%2F%2Fwww.sciencedirect.com"
-        ),
         "home_url": "https://www.sciencedirect.com/",
-        "cookie_accept": [
-            'button:has-text("Accept All")',
-            'button:has-text("Accept all cookies")',
-            '#onetrust-accept-btn-handler',
-        ],
-        "target_url_pattern": "**/sciencedirect.com/**",
+        "domains": ("sciencedirect.com", "sciencedirectassets.com", "elsevier.com"),
         "adapter": "carsi_search.databases.sciencedirect:ScienceDirectAdapter",
     },
 
@@ -43,8 +24,7 @@ DB_REGISTRY = {
         "name": "cnki",
         "label": "CNKI 知网",
         "home_url": "https://kns.cnki.net/kns8s/search",
-        "cookie_accept": [],
-        "target_url_pattern": "**/cnki.net/**",
+        "domains": ("cnki.net", "cnki.com.cn"),
         "adapter": "carsi_search.databases.cnki:CnkiAdapter",
     },
 }
@@ -56,6 +36,34 @@ def get_db(name: str) -> dict | None:
 
 def list_dbs() -> list[str]:
     return list(DB_REGISTRY.keys())
+
+
+def domain_matches(host: str, domains) -> bool:
+    host = host.lower().lstrip(".").rstrip(".")
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def session_domains(db: str | None = None) -> tuple[str, ...]:
+    if db is not None:
+        config = get_db(db)
+        if config is None:
+            raise ValueError(f"Unknown database: {db}")
+        return config["domains"]
+    return tuple(domain for config in DB_REGISTRY.values() for domain in config["domains"])
+
+
+def database_url(db: str, url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        return (
+            parsed.scheme == "https"
+            and not parsed.username
+            and not parsed.password
+            and parsed.port in (None, 443)
+            and domain_matches(parsed.hostname or "", session_domains(db))
+        )
+    except (ValueError, TypeError):
+        return False
 
 
 def _import_adapter(adapter_path: str):

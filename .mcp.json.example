@@ -1,9 +1,12 @@
 {
-  "_comment": "复制此文件为 .mcp.json，把 <克隆目录> 换成你 clone 仓库的绝对路径。Chrome/Edge 会自动启动无需手动配置。",
+  "_comment": "复制此文件为 .mcp.json，把 <克隆目录> 换成你 clone 仓库的绝对路径。Chrome/Edge 会自动启动；IEEE_API_KEY 为可选项，留空或删掉也可免 Key 正常使用。",
   "mcpServers": {
     "cnki-ieee-download": {
       "command": "python",
-      "args": ["<克隆目录>/cnki-ieee-download/server.py"]
+      "args": ["<克隆目录>/cnki-ieee-download/server.py"],
+      "env": {
+        "IEEE_API_KEY": ""
+      }
     }
   }
 }

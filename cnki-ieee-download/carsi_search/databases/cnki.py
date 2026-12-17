@@ -5,64 +5,228 @@ CNKI (中国知网) database adapter — CDP mode only.
 CNKI 的反爬系统会检测 Playwright 浏览器（无论 headless 还是有头模式），
 直接跳转到滑块验证页（blockPuzzle）。验证无法自动完成。
 
-=== 解决方案：CDP 连接用户的真实 Chrome ===
-通过 CDP (Chrome DevTools Protocol) 连接用户已打开的 Chrome 浏览器：
-- 用户在自己的 Chrome 中登录 CNKI（机构登录 → 校外访问）
+=== 解决方案：CDP 连接用户的真实 Chrome/Edge ===
+通过 CDP (Chrome DevTools Protocol) 连接用户已打开的 Chrome/Edge 浏览器：
+- 用户在自己的浏览器中登录 CNKI（机构登录 → 校外访问）
 - 代码通过 `playwright.chromium.connect_over_cdp("http://127.0.0.1:9222")` 连接
-- CNKI 无法检测到自动化（因为是真实浏览器）
-- 搜索、详情、下载全部正常工作
-
-=== 前提条件 ===
-1. Chrome 必须以调试模式启动: chrome --remote-debugging-port=9222
-2. 用户必须在 Chrome 中登录 CNKI
-3. 端口 9222 必须可访问（curl http://127.0.0.1:9222/json/version 验证）
-
-=== 经过验证的 CNKI DOM 选择器 ===
-搜索结果:
-  - 搜索输入框: input.search-input
-  - 搜索按钮: input.search-btn
-  - 结果行: .result-table-list tbody tr
-  - 标题链接: td.name a.fz14
-  - 作者: td.author a.KnowledgeNetLink
-  - 期刊: td.source a
-  - 日期: td.date
-  - 引用数: td.quote
-  - 下载数: td.download
-  - 结果总数: .pagerTitleCell
-  - 翻页输入: input.countPageMark
-  - 验证码: #tcaptcha_transform_dy (getBoundingClientRect().top >= 0 表示可见)
-
-详情页:
-  - 标题: .brief h1 (需去除 "网络首发"/"附视频" 后缀)
-  - 作者: h3.author (第一个是作者，第二个是单位)
-  - 摘要: .abstract-text
-  - 关键词: p.keywords a
-  - 基金: p.funds
-  - 分类号: .clc-code
-  - 期刊: .doc-top a
-  - DOI: .top-tip span a[href*="doi.org"]
-  - 下载: #pdfDown / #cajDown / .btn-dlpdf a / .btn-dlcaj a
-  - 未登录: .downloadlink.icon-notlogged
-
-=== 已知坑 ===
-1. CNKI 搜索页和详情页可能在不同标签页打开（target="_blank"）
-2. 验证码出现后需要用户手动滑块验证
-3. fsso.cnki.net 的学校搜索用 JS 自动补全，需要触发 keyup 事件
-4. CNKI 的 bar.cnki.net 下载服务有独立认证，和 kns.cnki.net 不共享 session
+- 复用真实浏览器的登录状态，验证码仍需人工完成
 """
 
 import asyncio
 from datetime import datetime
+import re
 from .base import BaseAdapter
+from ..errors import ToolError
 
 
 # CNKI 搜索结果页的排序按钮 ID 映射
 SORT_MAP = {
-    "relevance": "FFD",    # 相关性排序
+    "relevance": "FFD",    # 相关度排序
     "date": "PT",          # 发表时间
-    "citations": "CF",     # 被引量
-    "downloads": "DFR",    # 下载量
+    "citations": "CF",     # 被引
+    "downloads": "DFR",    # 下载
 }
+
+CNKI_DOC_TYPES: dict[str, str | None] = {
+    "all": None,
+    "journal": "学术期刊",
+    "thesis": "学位论文",
+    "doctoral": "博士",
+    "master": "硕士",
+    "conference": "会议",
+}
+
+CNKI_PAGE_SIZES: tuple[int, ...] = (10, 20, 50)
+
+
+def build_cnki_expert_query(
+    query: str,
+    *,
+    author: str | None = None,
+    journal: str | None = None,
+    year_start: str | None = None,
+    year_end: str | None = None,
+) -> str:
+    """Build a high-recall CNKI professional search (专业检索) expression."""
+    raw_query = (query or "").strip()
+    parts: list[str] = []
+
+    if raw_query:
+        if re.search(r"\b(?:SU|SU%|TI|KY|AU|LY|FT|TKA|AB|AF|FI|RP)\s*%?=", raw_query, re.IGNORECASE):
+            parts.append(f"({raw_query})" if (author or journal or year_start or year_end) else raw_query)
+        else:
+            tokens = [tok.replace("'", "").strip() for tok in raw_query.split() if tok.replace("'", "").strip()]
+            if not tokens:
+                tokens = [raw_query.replace("'", "")]
+            parts.extend(f"SU%='{tok}'" for tok in tokens)
+
+    if isinstance(author, str) and author.strip():
+        clean_author = author.replace("'", "").strip()
+        if clean_author:
+            parts.append(f"AU='{clean_author}'")
+
+    if isinstance(journal, str) and journal.strip():
+        clean_journal = journal.replace("'", "").strip()
+        if clean_journal:
+            parts.append(f"LY='{clean_journal}'")
+
+    if year_start or year_end:
+        start = str(year_start or "1900").strip()
+        end = str(year_end or datetime.now().year).strip()
+        parts.append(f"YE BETWEEN ('{start}','{end}')")
+
+    return " AND ".join(parts)
+
+
+def parse_cnki_pub_info(top_tip: str, journal: str = "") -> dict[str, str]:
+    """Parse CNKI kns8s .top-tip / .doc-top string into structured publication fields."""
+    cleaned_journal = re.sub(r"查看该刊数据库收录来源.*$", "", journal or "").strip().rstrip(" .·。").strip()
+    raw = re.sub(r"查看该刊数据库收录来源.*$", "", top_tip or "").strip()
+    raw = re.sub(r"\s+", " ", raw).strip()
+
+    year = ""
+    volume = ""
+    issue = ""
+    pages = ""
+
+    # Strip leading journal prefix like "国防科技大学学报 ."
+    rest = raw
+    if "." in rest:
+        prefix, tail = rest.split(".", 1)
+        if not cleaned_journal and prefix.strip():
+            cleaned_journal = prefix.strip()
+        rest = tail.strip()
+    elif cleaned_journal and rest.startswith(cleaned_journal):
+        rest = rest[len(cleaned_journal):].strip()
+
+    # Match patterns like: "2026 ,48 (02) : 349-366" or "2025 ,(11) : 12-18" or "2026"
+    m_full = re.search(
+        r"\b((?:19|20)\d{2})\b(?:\s*,\s*(\d+))?(?:\s*\(\s*([^)]+?)\s*\))?(?:\s*[:：]\s*([A-Za-z0-9\-+]+))?",
+        rest,
+    )
+    if m_full:
+        year = m_full.group(1) or ""
+        volume = (m_full.group(2) or "").strip()
+        issue = (m_full.group(3) or "").strip()
+        pages = (m_full.group(4) or "").strip()
+    else:
+        m_year = re.search(r"\b((?:19|20)\d{2})\b", raw)
+        if m_year:
+            year = m_year.group(1)
+
+    pub_parts = []
+    if year:
+        vol_issue = year
+        if volume and issue:
+            vol_issue += f", {volume}({issue})"
+        elif volume:
+            vol_issue += f", {volume}"
+        elif issue:
+            vol_issue += f"({issue})"
+        if pages:
+            vol_issue += f": {pages}"
+        pub_parts.append(vol_issue)
+    pub_info = " ".join(pub_parts) if pub_parts else rest
+
+    return {
+        "journal": cleaned_journal,
+        "pubInfo": pub_info,
+        "year": year,
+        "volume": volume,
+        "issue": issue,
+        "pages": pages,
+    }
+
+
+def build_cnki_gbt7714(meta: dict) -> str:
+    """Build a standard GB/T 7714 citation string from CNKI metadata."""
+    title = (meta.get("title") or "").strip()
+    if not title:
+        return ""
+    raw_authors = meta.get("authors") or []
+    authors = [a.strip() for a in raw_authors if isinstance(a, str) and a.strip()]
+    if len(authors) > 3:
+        author_str = ", ".join(authors[:3]) + ", 等"
+    else:
+        author_str = ", ".join(authors)
+
+    journal = (meta.get("journal") or "").strip()
+    year = (meta.get("year") or "").strip()
+    volume = (meta.get("volume") or "").strip()
+    issue = (meta.get("issue") or "").strip()
+    pages = (meta.get("pages") or "").strip()
+    doc_type = (meta.get("doc_type") or "") + (meta.get("degree") or "")
+
+    prefix = f"{author_str}. " if author_str else ""
+    if any(k in doc_type for k in ("博士", "硕士", "学位")) or meta.get("advisor"):
+        loc = f": {journal}" if journal else ""
+        yr = f", {year}" if year else ""
+        return f"{prefix}{title}[D]{loc}{yr}."
+    if "会议" in doc_type:
+        venue = f"//{journal}" if journal else ""
+        yr = f", {year}" if year else ""
+        pg = f": {pages}" if pages else ""
+        return f"{prefix}{title}[C]{venue}{yr}{pg}."
+
+    pub = f". {journal}" if journal else ""
+    if year:
+        pub += f", {year}"
+    if volume:
+        pub += f", {volume}"
+    if issue:
+        pub += f"({issue})"
+    if pages:
+        pub += f": {pages}"
+    return f"{prefix}{title}[J]{pub}."
+
+
+def build_cnki_bibtex(meta: dict) -> str:
+    """Build a standard BibTeX entry from CNKI metadata."""
+    title = (meta.get("title") or "").strip()
+    if not title:
+        return ""
+    raw_authors = meta.get("authors") or []
+    authors = [a.strip() for a in raw_authors if isinstance(a, str) and a.strip()]
+    journal = (meta.get("journal") or "").strip()
+    year = (meta.get("year") or "").strip()
+    volume = (meta.get("volume") or "").strip()
+    issue = (meta.get("issue") or "").strip()
+    pages = (meta.get("pages") or "").strip()
+    doi = (meta.get("doi") or "").strip()
+    doc_type = (meta.get("doc_type") or "") + (meta.get("degree") or "")
+
+    if "博士" in doc_type:
+        entry_type = "phdthesis"
+        venue_key = "school"
+    elif "硕士" in doc_type or "学位" in doc_type or meta.get("advisor"):
+        entry_type = "mastersthesis"
+        venue_key = "school"
+    elif "会议" in doc_type:
+        entry_type = "inproceedings"
+        venue_key = "booktitle"
+    else:
+        entry_type = "article"
+        venue_key = "journal"
+
+    cite_key = f"cnki_{year}" if year else "cnki_paper"
+    lines = [f"@{entry_type}{{{cite_key},"]
+    if authors:
+        lines.append(f"  author = {{{' and '.join(authors)}}},")
+    lines.append(f"  title = {{{title}}},")
+    if journal:
+        lines.append(f"  {venue_key} = {{{journal}}},")
+    if year:
+        lines.append(f"  year = {{{year}}},")
+    if volume:
+        lines.append(f"  volume = {{{volume}}},")
+    if issue:
+        lines.append(f"  number = {{{issue}}},")
+    if pages:
+        lines.append(f"  pages = {{{pages}}},")
+    if doi:
+        lines.append(f"  doi = {{{doi}}},")
+    lines.append("}")
+    return "\n".join(lines)
 
 
 class CnkiAdapter(BaseAdapter):
@@ -70,148 +234,60 @@ class CnkiAdapter(BaseAdapter):
     home_url = "https://kns.cnki.net/kns8s/search"
     pro_search_url = "https://kns.cnki.net/kns8s/AdvSearch?type=expert&classid=WD0FTY92&rlang=CHINESE"
 
-    # ── 登录 ──────────────────────────────────────────────────────
-    # CNKI 登录流程: kns.cnki.net → 机构登录 → 校外访问 → fsso.cnki.net → CARSI IdP
-    # 注意: 此方法在 CDP 模式下通常不需要调用（用户在 Chrome 中手动登录）
-    # 只在 Playwright 新浏览器模式下使用（已被 CDP 模式取代）
-
-    async def login(self, username: str, password: str, carsi_auth=None) -> dict:
-        """Login to CNKI via 机构登录 → 校外访问 → fsso.cnki.net → CARSI.
-
-        流程:
-        1. 打开 kns.cnki.net
-        2. 点击"机构登录"
-        3. 点击"校外访问" → 跳转到 fsso.cnki.net
-        4. 在 fsso.cnki.net 搜索学校（JS 自动补全）
-        5. CARSI IdP 认证（填写账号密码 + 同意条款）
-        6. 回到 kns.cnki.net
-
-        注意: fsso.cnki.net 的搜索是 JS 自动补全，需要通过 keyup 事件触发。
-        """
-        await self._navigate(self.home_url)
-        await asyncio.sleep(2)
-
-        # 点击"机构登录"
-        try:
-            inst_link = self.page.locator('a:has-text("机构登录"), a:has-text("登录")').first
-            if await inst_link.count() > 0:
-                await inst_link.click()
-                await asyncio.sleep(2)
-        except Exception:
-            pass
-
-        # 点击"校外访问" — 可能是隐藏元素，用 JS click 兜底
-        try:
-            offcampus = self.page.locator('a:has-text("校外访问")').first
-            if await offcampus.count() > 0:
-                await offcampus.click()
-                await asyncio.sleep(3)
-            else:
-                await self.page.evaluate("""() => {
-                    const links = document.querySelectorAll('a');
-                    for (const a of links) {
-                        if (a.textContent?.includes('校外访问')) { a.click(); return; }
-                    }
-                }""")
-                await asyncio.sleep(3)
-        except Exception:
-            pass
-
-        # fsso.cnki.net: 搜索学校并选择
-        # 注意: 必须触发 keyup 事件才能激活自动补全，fill() 不够
-        if "fsso" in self.page.url or "cnki.net" in self.page.url:
-            await self.page.evaluate("""() => {
-                const input = document.querySelector('input#o');
-                if (input) {
-                    input.value = "西安电子科技大学";
-                    input.dispatchEvent(new KeyboardEvent('keyup', {key: '学', keyCode: 88, bubbles: true}));
-                }
-            }""")
-            await asyncio.sleep(2)
-            await self.page.evaluate("""() => {
-                const items = document.querySelectorAll('.auto_show div');
-                for (const el of items) {
-                    if (el.textContent?.includes('西安电子科技大学')) { el.click(); return; }
-                }
-            }""")
-            await asyncio.sleep(3)
-
-        # CARSI IdP 认证
-        if "idp.xidian.edu.cn" in self.page.url and carsi_auth:
-            await carsi_auth._handle_cas_login(self.page, username, password)
-            await asyncio.sleep(1)
-
-        # 处理同意条款页面（可能有多轮）
-        for _ in range(5):
-            if "idp.xidian.edu.cn" not in self.page.url:
-                break
-            await self.page.evaluate("""() => {
-                document.querySelectorAll('input[type="checkbox"]').forEach(cb => {
-                    cb.checked = true; cb.dispatchEvent(new Event('change', {bubbles:true}));
-                });
-                document.querySelectorAll('button, input[type="submit"]').forEach(b => {
-                    if (!(b.textContent||b.value||'').includes('拒绝')) b.click();
-                });
-            }""")
-            await asyncio.sleep(3)
-
-        await asyncio.sleep(3)
-        url = self.page.url
-        if "cnki.net" in url:
-            return {"success": True, "url": url}
-        return {"success": False, "url": url}
-
     # ── 搜索 ──────────────────────────────────────────────────────
 
     async def search(self, query: str, **kwargs) -> dict:
-        """基础关键词搜索，支持分页和排序。
-
-        如果提供了高级筛选参数（author/journal/year_start/year_end），
-        自动切换到高级搜索页面。
-
-        注意: 搜索输入框的 timeout 设为 90 秒，因为首次可能需要手动过验证码。
-        """
-        page_num = kwargs.get("page", 1)
+        """基础关键词搜索，支持文献类型、每页条数、排序与分页。"""
+        page_num = self._page_number(kwargs)
         sort = kwargs.get("sort")
         author = kwargs.get("author")
         journal = kwargs.get("journal")
         year_start = kwargs.get("year_start")
         year_end = kwargs.get("year_end")
+        doc_type = kwargs.get("doc_type")
+        page_size = kwargs.get("page_size")
 
-        # 有高级筛选时用 AdvSearch 页面
         if author or journal or year_start or year_end:
             return await self._advanced_search(
                 query, author=author, journal=journal,
                 year_start=year_start, year_end=year_end,
                 sort=sort, page_num=page_num,
+                doc_type=doc_type, page_size=page_size,
             )
 
         await self._navigate(self.home_url)
 
-        # 等搜索框出现（可能需要先过验证码）
         try:
-            await self.page.wait_for_selector('input.search-input', timeout=90000)
+            await self.page.wait_for_selector('input.search-input', timeout=20000)
         except Exception:
+            if await self._check_captcha():
+                return {"success": False, "error": "captcha"}
             return {"success": False, "error": "timeout — CNKI 可能显示了验证码，请在浏览器中完成后重试"}
 
         if await self._check_captcha():
-            return {"success": False, "error": "captcha — 请在浏览器中手动完成滑块验证后重试"}
+            return {"success": False, "error": "captcha"}
 
         await self.page.fill('input.search-input', query)
         await self.page.click('input.search-btn')
 
-        # 等结果加载
         try:
             await self.page.wait_for_function(
-                "document.body.innerText.includes('条结果')", timeout=30000
+                "document.body.innerText.includes('条结果') || document.body.innerText.includes('没有找到')",
+                timeout=30000,
             )
         except Exception:
             return {"success": False, "error": "timeout waiting for results"}
 
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.4)
 
         if await self._check_captcha():
             return {"success": False, "error": "captcha"}
+
+        if doc_type and doc_type != "all":
+            await self._apply_doc_type(doc_type)
+
+        if page_size and page_size in CNKI_PAGE_SIZES:
+            await self._apply_page_size(page_size)
 
         if sort and sort in SORT_MAP:
             await self._apply_sort(SORT_MAP[sort])
@@ -223,24 +299,15 @@ class CnkiAdapter(BaseAdapter):
 
     async def _advanced_search(self, query, author=None, journal=None,
                                year_start=None, year_end=None, sort=None,
-                               page_num=1) -> dict:
-        """专业检索 — 使用 CNKI 专业检索页面的文本查询语法。
-
-        字段代码: SU=主题, AU=作者, LY=文献来源, KY=关键词, TI=篇名
-        多条件用 AND 连接，例如: SU=MIMO雷达 AND AU=张三 AND LY=信号处理
-        """
-        # 构建专业检索查询字符串
-        # CNKI 专业检索支持在查询串中直接指定年份: YE BETWEEN ('2022','2025')
-        parts = [f"SU={query}"]
-        if author:
-            parts.append(f"AU={author}")
-        if journal:
-            parts.append(f"LY={journal}")
-        if year_start or year_end:
-            start = year_start or "1900"
-            end = year_end or str(datetime.now().year)
-            parts.append(f"YE BETWEEN ('{start}','{end}')")
-        pro_query = " AND ".join(parts)
+                               page_num=1, doc_type=None, page_size=None) -> dict:
+        """专业检索 — 使用 CNKI 专业检索页面的文本查询语法。"""
+        pro_query = build_cnki_expert_query(
+            query,
+            author=author,
+            journal=journal,
+            year_start=year_start,
+            year_end=year_end,
+        )
 
         await self._navigate(self.pro_search_url)
 
@@ -252,7 +319,6 @@ class CnkiAdapter(BaseAdapter):
         if await self._check_captcha():
             return {"success": False, "error": "captcha"}
 
-        # 找到专业检索输入框并填入查询
         try:
             textarea = await self.page.query_selector('textarea.search-input, #expert-search-input, textarea')
             if textarea:
@@ -263,7 +329,6 @@ class CnkiAdapter(BaseAdapter):
         except Exception as e:
             return {"success": False, "error": f"failed to fill search query: {e}"}
 
-        # 点击检索按钮
         try:
             btn = await self.page.query_selector('input.search-btn, button.search-btn, input[value="检索"], button:has-text("检索")')
             if btn:
@@ -273,19 +338,24 @@ class CnkiAdapter(BaseAdapter):
         except Exception as e:
             return {"success": False, "error": f"failed to click search: {e}"}
 
-        # 等待结果
         try:
             await self.page.wait_for_function(
-                "document.body.innerText.includes('条结果') || document.body.innerText.includes('找到')",
-                timeout=30000
+                "document.body.innerText.includes('条结果') || document.body.innerText.includes('找到') || document.body.innerText.includes('没有找到')",
+                timeout=30000,
             )
         except Exception:
             return {"success": False, "error": "timeout waiting for results"}
 
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.4)
 
         if await self._check_captcha():
             return {"success": False, "error": "captcha"}
+
+        if doc_type and doc_type != "all":
+            await self._apply_doc_type(doc_type)
+
+        if page_size and page_size in CNKI_PAGE_SIZES:
+            await self._apply_page_size(page_size)
 
         if sort and sort in SORT_MAP:
             await self._apply_sort(SORT_MAP[sort])
@@ -295,42 +365,194 @@ class CnkiAdapter(BaseAdapter):
 
         return await self._extract_results()
 
-    async def _apply_sort(self, sort_id: str):
-        """点击排序按钮并等待结果刷新。"""
+    async def _result_fingerprint(self) -> str:
+        return await self.page.evaluate(
+            """() => {
+                const links = Array.from(document.querySelectorAll('.result-table-list td.name a.fz14')).map(a => a.href);
+                const total = document.querySelector('.pagerTitleCell')?.innerText?.trim() || '';
+                return total + '|' + links.join('\\n');
+            }"""
+        )
+
+    async def _apply_doc_type(self, doc_type: str):
+        """按文献类型标签筛选（学术期刊 / 学位论文 / 博士 / 硕士 / 会议）。"""
+        label = CNKI_DOC_TYPES.get(doc_type)
+        if not label:
+            return
         try:
-            await self.page.click(f'a#{sort_id}')
-            await self.page.wait_for_function(
-                "document.body.innerText.includes('条结果')", timeout=15000
+            before = await self._result_fingerprint()
+            clicked = await self.page.evaluate(
+                """target => {
+                    const links = Array.from(document.querySelectorAll('a[name="classify"], .doctype-menus a'));
+                    for (const a of links) {
+                        const text = (a.innerText || '').replace(/\\s+/g, '');
+                        if (text.startsWith(target)) {
+                            a.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }""",
+                label,
             )
-            await asyncio.sleep(0.5)
+            if not clicked:
+                raise ToolError("FILTER_FAILED", f"CNKI document type filter '{label}' was not found.")
+            await self.page.wait_for_function(
+                """before => {
+                    const links = Array.from(document.querySelectorAll('.result-table-list td.name a.fz14')).map(a => a.href);
+                    const total = document.querySelector('.pagerTitleCell')?.innerText?.trim() || '';
+                    const empty = /没有找到|0\\s*条结果/.test(document.body?.innerText || '');
+                    return empty || (total + '|' + links.join('\\n')) !== before;
+                }""",
+                arg=before, timeout=15000,
+            )
+            await asyncio.sleep(0.3)
+        except ToolError:
+            raise
+        except Exception:
+            raise ToolError("FILTER_FAILED", f"CNKI document type filtering for '{label}' did not complete.") from None
+
+    async def _apply_page_size(self, page_size: int):
+        """切换每页显示条数 (10 / 20 / 50)。"""
+        try:
+            before = await self._result_fingerprint()
+            action = await self.page.evaluate(
+                """size => {
+                    const cur = document.querySelector('#perPageDiv li.cur');
+                    if (cur && cur.getAttribute('data-val') === String(size)) return 'already';
+                    const item = document.querySelector(`#perPageDiv li[data-val="${size}"] a, #perPageDiv li[data-val="${size}"]`);
+                    if (!item) return 'missing';
+                    item.click();
+                    return 'clicked';
+                }""",
+                page_size,
+            )
+            if action != 'clicked':
+                return
+            await self.page.wait_for_function(
+                """before => {
+                    const links = Array.from(document.querySelectorAll('.result-table-list td.name a.fz14')).map(a => a.href);
+                    const total = document.querySelector('.pagerTitleCell')?.innerText?.trim() || '';
+                    return links.length > 0 && (total + '|' + links.join('\\n')) !== before;
+                }""",
+                arg=before, timeout=15000,
+            )
+            await asyncio.sleep(0.3)
         except Exception:
             pass
 
-    async def _go_to_page(self, page_num: int):
-        """跳转到指定页码。CNKI 的页码输入框是 input.countPageMark。"""
+    async def _apply_sort(self, sort_id: str):
+        """点击排序按钮并等待结果刷新（兼容新版 li#CF 与旧版 a#CF）。"""
         try:
+            before = await self._result_fingerprint()
+            el = await self.page.query_selector(f'#orderList li#{sort_id}, li#{sort_id}, a#{sort_id}')
+            if not el:
+                raise ToolError("SORT_FAILED", f"CNKI sort control #{sort_id} was not found.")
+            cls = (await el.get_attribute("class")) or ""
+            if "cur" in cls.split() and "ASC" not in cls.upper():
+                return
+            await el.click()
+            try:
+                await self.page.wait_for_function(
+                    """([before, sid]) => {
+                        const links = Array.from(document.querySelectorAll('.result-table-list td.name a.fz14')).map(a => a.href);
+                        const total = document.querySelector('.pagerTitleCell')?.innerText?.trim() || '';
+                        const fp = total + '|' + links.join('\\n');
+                        if (fp !== before && links.length > 0) return true;
+                        const active = document.querySelector(`#orderList li#${sid}.cur, li#${sid}.cur`);
+                        return !!active && links.length <= 1;
+                    }""",
+                    arg=[before, sort_id], timeout=15000,
+                )
+            except Exception:
+                # If total results <= 1 or top order didn't change, verify sort tab became active.
+                active = await self.page.query_selector(f'#orderList li#{sort_id}.cur, li#{sort_id}.cur')
+                if not active:
+                    raise
+            await asyncio.sleep(0.3)
+        except ToolError:
+            raise
+        except Exception:
+            raise ToolError("SORT_FAILED", "CNKI sorting did not complete; results were not reported as sorted.") from None
+
+    async def _go_to_page(self, page_num: int):
+        """跳转到指定页码（兼容旧版 input.countPageMark 与新版 a[data-curpage] / #PageNext）。"""
+        try:
+            before = await self.page.evaluate(
+                "() => Array.from(document.querySelectorAll('.result-table-list td.name a.fz14')).map(a => a.href).join('\\n')"
+            )
             page_input = await self.page.query_selector('input.countPageMark')
             if page_input:
                 await page_input.fill(str(page_num))
                 await page_input.press('Enter')
                 await self.page.wait_for_function(
-                    "document.body.innerText.includes('条结果')", timeout=15000
+                    """before => {
+                        const links = Array.from(document.querySelectorAll('.result-table-list td.name a.fz14'));
+                        return links.length > 0 && links.map(a => a.href).join('\\n') !== before;
+                    }""",
+                    arg=before, timeout=15000,
                 )
-                await asyncio.sleep(0.5)
+                return
+
+            direct = await self.page.query_selector(f'a[data-curpage="{page_num}"]')
+            if direct:
+                await direct.click()
+                await self.page.wait_for_function(
+                    """before => {
+                        const links = Array.from(document.querySelectorAll('.result-table-list td.name a.fz14'));
+                        return links.length > 0 && links.map(a => a.href).join('\\n') !== before;
+                    }""",
+                    arg=before, timeout=15000,
+                )
+                await asyncio.sleep(0.3)
+                return
+
+            next_btn = await self.page.query_selector('#PageNext')
+            if not next_btn:
+                raise ToolError("PAGINATION_FAILED", "CNKI pagination control was not found.")
+
+            for _ in range(page_num):
+                direct = await self.page.query_selector(f'a[data-curpage="{page_num}"]')
+                if direct:
+                    cur_cls = (await direct.get_attribute("class")) or ""
+                    if "cur" in cur_cls.split():
+                        return
+                    step_before = await self.page.evaluate(
+                        "() => Array.from(document.querySelectorAll('.result-table-list td.name a.fz14')).map(a => a.href).join('\\n')"
+                    )
+                    await direct.click()
+                    await self.page.wait_for_function(
+                        """before => {
+                            const links = Array.from(document.querySelectorAll('.result-table-list td.name a.fz14'));
+                            return links.length > 0 && links.map(a => a.href).join('\\n') !== before;
+                        }""",
+                        arg=step_before, timeout=15000,
+                    )
+                    await asyncio.sleep(0.3)
+                    return
+
+                step_btn = await self.page.query_selector('#PageNext')
+                if not step_btn:
+                    raise ToolError("PAGINATION_FAILED", f"CNKI target page {page_num} is out of range.")
+                step_before = await self.page.evaluate(
+                    "() => Array.from(document.querySelectorAll('.result-table-list td.name a.fz14')).map(a => a.href).join('\\n')"
+                )
+                await step_btn.click()
+                await self.page.wait_for_function(
+                    """before => {
+                        const links = Array.from(document.querySelectorAll('.result-table-list td.name a.fz14'));
+                        return links.length > 0 && links.map(a => a.href).join('\\n') !== before;
+                    }""",
+                    arg=step_before, timeout=15000,
+                )
+                await asyncio.sleep(0.3)
+        except ToolError:
+            raise
         except Exception:
-            pass
+            raise ToolError("PAGINATION_FAILED", "CNKI did not load the requested page; previous results were not reused.") from None
 
     async def _extract_results(self) -> dict:
-        """从搜索结果页提取论文列表。
-
-        返回格式:
-        {
-            "success": true,
-            "total": "10,318",
-            "page": "1/300",
-            "papers": [{"title": "...", "url": "...", "authors": "...", ...}]
-        }
-        """
+        """从搜索结果页提取论文列表。"""
         result = await self.page.evaluate("""
             () => {
                 const rows = document.querySelectorAll('.result-table-list tbody tr');
@@ -345,6 +567,7 @@ class CnkiAdapter(BaseAdapter):
                         authors: authors.join('; '),
                         journal: row.querySelector('td.source a')?.innerText?.trim() || '',
                         date: row.querySelector('td.date')?.innerText?.trim() || '',
+                        doc_type: row.querySelector('td.data')?.innerText?.trim() || '',
                         citations: row.querySelector('td.quote')?.innerText?.trim() || '',
                         downloads: row.querySelector('td.download')?.innerText?.trim() || '',
                     };
@@ -352,7 +575,8 @@ class CnkiAdapter(BaseAdapter):
                 return {
                     success: true,
                     total: document.querySelector('.pagerTitleCell')?.innerText?.match(/([\\d,]+)/)?.[1] || '0',
-                    page: document.querySelector('.countPageMark')?.innerText || '1/1',
+                    page: document.querySelector('input.countPageMark')?.value
+                        || document.querySelector('.countPageMark')?.innerText?.trim() || '1',
                     papers: results,
                 };
             }
@@ -362,34 +586,35 @@ class CnkiAdapter(BaseAdapter):
     # ── 详情 ──────────────────────────────────────────────────────
 
     async def detail(self, url: str, **kwargs) -> dict:
-        """获取论文详情页完整元数据。
-
-        详情页结构: .brief 容器内包含所有信息。
-        作者和单位都在 h3.author 中（第一个是作者，第二个是单位）。
-        标题需要去除 "网络首发" 和 "附视频" 后缀。
-        """
+        """获取论文详情页完整元数据，自动展开长摘要并解析卷期页码与引用格式。"""
         await self._navigate(url)
 
         try:
             await self.page.wait_for_selector('.brief', timeout=15000)
         except Exception:
             pass
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.4)
 
         if await self._check_captcha():
             return {"success": False, "error": "captcha"}
+
+        try:
+            more_btn = await self.page.query_selector('#ChDivSummaryMore')
+            if more_btn and await more_btn.is_visible():
+                await more_btn.click()
+                await asyncio.sleep(0.3)
+        except Exception:
+            pass
 
         result = await self.page.evaluate("""
             () => {
                 const brief = document.querySelector('.brief');
                 if (!brief) return { success: false, error: 'Paper detail section not found' };
 
-                // 标题: 去除后缀
                 const title = (brief.querySelector('h1')?.innerText?.trim() || '')
                     .replace(/\\s*附视频\\s*$/, '')
                     .replace(/\\s*网络首发\\s*$/, '');
 
-                // 作者: 第一个 h3.author 是作者，第二个是单位
                 const authorH3s = brief.querySelectorAll('h3.author');
                 const authors = [];
                 if (authorH3s[0]) {
@@ -404,34 +629,80 @@ class CnkiAdapter(BaseAdapter):
                     });
                 }
 
-                const abstract = document.querySelector('.abstract-text')?.innerText?.trim() || '';
+                const abstract = (
+                    document.querySelector('#ChDivSummary')?.innerText
+                    || document.querySelector('.abstract-text')?.innerText
+                    || ''
+                ).trim();
                 const keywordsP = document.querySelector('p.keywords');
                 const keywords = keywordsP
                     ? Array.from(keywordsP.querySelectorAll('a')).map(a => a.innerText?.replace(/;$/, '').trim())
                     : [];
                 const fund = document.querySelector('p.funds')?.innerText?.trim() || '';
                 const classification = document.querySelector('.clc-code')?.innerText?.trim() || '';
-                const journal = document.querySelector('.doc-top')?.querySelector('a')?.innerText?.trim() || '';
-                const pubInfo = document.querySelector('.head-time')?.innerText?.trim() || '';
-                const doi = document.querySelector('.top-tip span a[href*="doi.org"]')?.innerText?.trim() || '';
+                const journalRaw = document.querySelector('.doc-top a, .top-tip a')?.innerText?.trim() || '';
+                const topTip = (
+                    document.querySelector('.top-tip')?.innerText
+                    || document.querySelector('.doc-top')?.innerText
+                    || document.querySelector('.head-time')?.innerText
+                    || ''
+                ).trim();
+
+                let doi = document.querySelector('.top-tip span a[href*="doi.org"]')?.innerText?.trim() || '';
+                let onlineDate = '';
+                let advisor = '';
+                let degree = '';
+
+                const rows = Array.from(document.querySelectorAll('.row, .top-space .row, li.top-space'));
+                for (const row of rows) {
+                    const txt = (row.innerText || '').replace(/\\s+/g, ' ').trim();
+                    if (!doi) {
+                        const mDoi = txt.match(/DOI\\s*[:：]\\s*(10\\.\\d{4,9}\\/\\S+)/i);
+                        if (mDoi) doi = mDoi[1].trim();
+                    }
+                    if (!onlineDate && txt.includes('在线公开时间')) {
+                        const mDate = txt.match(/(\\d{4}-\\d{2}-\\d{2}(?:\\s+\\d{2}:\\d{2})?)/);
+                        if (mDate) onlineDate = mDate[1];
+                    }
+                    if (!advisor && /^导师\\s*[:：]/.test(txt)) {
+                        advisor = txt.replace(/^导师\\s*[:：]\\s*/, '').trim();
+                    }
+                    if (!degree && /^(?:学位级别|论文级别)\\s*[:：]/.test(txt)) {
+                        degree = txt.replace(/^(?:学位级别|论文级别)\\s*[:：]\\s*/, '').trim();
+                    }
+                }
+
                 const isOnlineFirst = !!brief.querySelector('.icon-shoufa');
 
                 return {
                     success: true, title, authors, affiliations, abstract, keywords,
-                    fund, classification, journal, pubInfo, doi, isOnlineFirst,
+                    fund, classification, journalRaw, topTip, doi, onlineDate,
+                    advisor, degree, isOnlineFirst,
                 };
             }
         """)
+        if not result.get("success"):
+            return result
+
+        parsed_pub = parse_cnki_pub_info(result.pop("topTip", ""), result.pop("journalRaw", ""))
+        result.update(parsed_pub)
+        if result.get("advisor") or result.get("degree"):
+            result["doc_type"] = result.get("degree") or "学位论文"
+        elif result.get("volume") or result.get("issue") or result.get("pages"):
+            result["doc_type"] = "学术期刊"
+        elif result.get("journal") and re.search(r"(大学|学院|研究院)$", result["journal"]):
+            result["doc_type"] = "学位论文"
+        else:
+            result["doc_type"] = "学术期刊"
+
+        result["citation_gbt7714"] = build_cnki_gbt7714(result)
+        result["bibtex"] = build_cnki_bibtex(result)
         return result
 
     # ── 辅助方法 ──────────────────────────────────────────────────
 
     async def _check_captcha(self) -> bool:
-        """检查腾讯滑块验证码是否显示。
-
-        #tcaptcha_transform_dy 元素在页面加载时就存在但隐藏在 top:-1000000px。
-        只有当 top >= 0 时才是真正的验证码弹窗。
-        """
+        """检查腾讯滑块验证码是否显示。"""
         try:
             el = await self.page.query_selector('#tcaptcha_transform_dy')
             if el:
@@ -441,51 +712,3 @@ class CnkiAdapter(BaseAdapter):
         except Exception:
             pass
         return False
-
-    # ── 下载 ──────────────────────────────────────────────────────
-    # 注意: 此 download 方法只在非 CDP 模式下使用。
-    # CDP 模式下，下载由 server.py 的 handle_cnki_download() 处理，
-    # 它使用 page.expect_download() 捕获下载事件并保存到项目目录。
-
-    async def download(self, url: str, **kwargs) -> dict:
-        """打开 CNKI 下载页面。用户在浏览器中手动完成下载。
-
-        注意: CNKI 的下载链接会打开新标签页（bar.cnki.net → docdown.cnki.net），
-        Playwright 的 expect_download 在某些情况下无法捕获。
-        所以此方法只点击链接，不负责保存文件。
-        """
-        await self._navigate(url)
-
-        try:
-            await self.page.wait_for_selector('.brief h1', timeout=15000)
-        except Exception:
-            return {"success": False, "error": "timeout loading page"}
-
-        if await self._check_captcha():
-            return {"success": False, "error": "captcha"}
-
-        info = await self.page.evaluate("""
-            () => {
-                const notLogged = document.querySelector('.downloadlink.icon-notlogged')
-                    || document.querySelector('[class*="notlogged"]');
-                if (notLogged) return { error: 'not_logged_in' };
-                const title = document.querySelector('.brief h1')?.innerText?.trim()
-                    ?.replace(/\\s*网络首发\\s*$/, '') || '';
-                const pdfLink = document.querySelector('#pdfDown, .btn-dlpdf a');
-                const cajLink = document.querySelector('#cajDown, .btn-dlcaj a');
-                const link = pdfLink || cajLink;
-                const format = pdfLink ? 'PDF' : 'CAJ';
-                return link ? { format, title } : { error: 'no_download_link' };
-            }
-        """)
-
-        if info.get("error"):
-            return {"success": False, "error": info["error"]}
-
-        await self.page.evaluate("""() => {
-            const link = document.querySelector('#pdfDown, .btn-dlpdf a, #cajDown, .btn-dlcaj a');
-            if (link) link.click();
-        }""")
-
-        return {"success": True, "format": info["format"], "title": info["title"],
-                "message": f"已在浏览器中打开 {info['format']} 下载页面。文件将保存到浏览器默认下载目录。"}

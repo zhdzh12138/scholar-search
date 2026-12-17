@@ -2,8 +2,7 @@
 ScienceDirect (Elsevier) database adapter.
 """
 
-import asyncio
-from urllib.parse import quote
+from urllib.parse import urlencode
 from .base import BaseAdapter
 
 
@@ -12,12 +11,12 @@ class ScienceDirectAdapter(BaseAdapter):
     home_url = "https://www.sciencedirect.com/"
 
     async def search(self, query: str, **kwargs) -> dict:
+        page_num = self._page_number(kwargs)
         search_url = (
             "https://www.sciencedirect.com/search?"
-            f"qs={quote(query)}&show=25"
+            + urlencode({"qs": query, "show": 25, "offset": (page_num - 1) * 25})
         )
         await self._navigate(search_url)
-        await asyncio.sleep(4)
 
         # 检测 Cloudflare 验证码，等待用户手动完成
         captcha_result = await self._check_and_notify_captcha()
@@ -26,10 +25,11 @@ class ScienceDirectAdapter(BaseAdapter):
 
         # 等搜索结果加载（标题链接）
         try:
-            await self.page.wait_for_selector(
-                'a[href*="/science/article/pii/"]', timeout=20000
+            await self.page.wait_for_function(
+                """() => document.querySelector('a[href*="/science/article/pii/"]')
+                    || /no results|no articles|0 results/i.test(document.body?.innerText || '')""",
+                timeout=20000,
             )
-            await asyncio.sleep(1)
         except Exception:
             # 可能验证码又出现了
             captcha_result = await self._check_and_notify_captcha()
@@ -81,8 +81,8 @@ class ScienceDirectAdapter(BaseAdapter):
                     papers.push({ title, url, pii, authors, year, abstract, pdfUrl: pdfA.href });
                 }
 
-                // 如果 "View PDF" 链接提取的论文不够，补充没有 PDF 链接的论文
-                if (papers.length < 5) {
+                // 搜索结果不能仅限于当前账号能直接下载 PDF 的论文。
+                {
                     const allLinks = document.querySelectorAll('a[href*="/science/article/pii/"]');
                     for (const a of allLinks) {
                         const href = a.href;
@@ -118,6 +118,7 @@ class ScienceDirectAdapter(BaseAdapter):
             }
         """)
 
+        result["page"] = page_num
         return result
 
     async def detail(self, url: str, **kwargs) -> dict:
@@ -203,6 +204,8 @@ class ScienceDirectAdapter(BaseAdapter):
             }
         """)
 
+        if not data.get("title"):
+            return {"success": False, "error": "Paper title not found"}
         return {"success": True, **data}
 
     async def _check_bot_challenge(self) -> bool:
