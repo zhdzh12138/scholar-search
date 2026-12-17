@@ -3,7 +3,9 @@
 import asyncio
 import json
 import os
+from pathlib import Path
 import subprocess
+import sys
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,22 +57,33 @@ class BrowserIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.runtime = await async_playwright().start()
         self.addAsyncCleanup(self.runtime.stop)
         profile = self.directory / "profile"
-        executable = _find_browser()
+        profile.mkdir(parents=True, exist_ok=True)
+        pw_chromium = getattr(self.runtime.chromium, "executable_path", None)
+        pw_available = bool(pw_chromium and Path(pw_chromium).exists())
+        if os.environ.get("CI") == "true" and pw_available:
+            executable = pw_chromium
+        else:
+            executable = _find_browser() or (pw_chromium if pw_available else None)
         if executable:
             self.owner_browser = None
-            self.owner_process = subprocess.Popen(
-                [
-                    executable, "--headless=new", "--no-first-run",
-                    "--disable-extensions", "--disable-background-networking",
-                    "--remote-debugging-port=0", f"--user-data-dir={profile}",
-                    "about:blank",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
+            launch_args = [
+                executable, "--headless=new", "--no-first-run",
+                "--disable-extensions", "--disable-background-networking",
+                "--remote-debugging-port=0", f"--user-data-dir={profile}",
+            ]
+            if sys.platform.startswith("linux"):
+                launch_args.extend(["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"])
+            launch_args.append("about:blank")
+            stderr_path = self.directory / "browser-stderr.log"
+            with stderr_path.open("wb") as stderr_file:
+                self.owner_process = subprocess.Popen(
+                    launch_args,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_file,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
             self.addAsyncCleanup(self._close_owned_browser)
-            # Installed Edge can hand off to another process. Wait for CDP,
+            # Installed Edge on Windows can hand off to another process. Wait for CDP,
             # not the launcher process, just as the production connection does.
             async def wait_for_endpoint():
                 endpoint = profile / "DevToolsActivePort"
@@ -81,6 +94,15 @@ class BrowserIntegrationTests(unittest.IsolatedAsyncioTestCase):
                             return lines[0]
                     except FileNotFoundError:
                         pass
+                    if os.name != "nt":
+                        rc = self.owner_process.poll()
+                        if rc is not None and not endpoint.exists():
+                            err_tail = ""
+                            try:
+                                err_tail = stderr_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+                            except OSError:
+                                pass
+                            raise RuntimeError(f"Browser exited early (code={rc}): {err_tail}")
                     await asyncio.sleep(0.1)
 
             port = await asyncio.wait_for(wait_for_endpoint(), timeout=15)
@@ -89,8 +111,11 @@ class BrowserIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.owner_context = self.owner_browser.contexts[0]
         else:
+            extra_args = ["--remote-debugging-port=0"]
+            if sys.platform.startswith("linux"):
+                extra_args.extend(["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"])
             self.owner_context = await self.runtime.chromium.launch_persistent_context(
-                str(profile), headless=True, args=["--remote-debugging-port=0"],
+                str(profile), headless=True, args=extra_args,
             )
             self.addAsyncCleanup(self.owner_context.close)
         port = (profile / "DevToolsActivePort").read_text(encoding="utf-8").splitlines()[0]
